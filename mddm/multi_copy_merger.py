@@ -20,6 +20,7 @@ from pathlib import Path
 import tempfile
 
 from lxml import etree
+from .word_comments import WordComments
 
 # 锚点引擎
 from .anchor_engine import (
@@ -198,6 +199,10 @@ def _paragraph_signature(element, relationships):
     for child in element:
         if not isinstance(child.tag, str) or child.tag in _IGNORED_PARAGRAPH_TAGS:
             continue
+        # Word puts a styled reference run at the end of an annotated range.
+        if child.tag == _wtag('r') and child.find(_wtag('commentReference')) is not None:
+            if all(node.tag in (_wtag('rPr'), _wtag('commentReference')) for node in child):
+                continue
         part = _paragraph_signature(child, relationships)
         if child.tag in (_wtag('pPr'), _wtag('rPr')) and not any(part[1:]):
             continue
@@ -300,8 +305,7 @@ class DocItem:
         return tuple(tuple((cell['rowspan'], cell['colspan']) for cell in row) for row in self.rows)
 
     def table_diff_key(self) -> tuple:
-        cell_text = tuple(tuple(cell['text'] for cell in row) for row in self.rows)
-        return self.table_shape(), cell_text
+        return tuple(tuple(cell['signature'] for cell in row) for row in self.rows)
 
     def __repr__(self):
         return f"<DocItem {self.type} #{self.index}: {self.content[:30]!r}>"
@@ -396,7 +400,7 @@ class OpenXMLDocumentEngine:
 
                 elif tag == 'tbl':
                     # 表格
-                    item = self._extract_table_item(child, table_counter)
+                    item = self._extract_table_item(child, table_counter, relationships)
                     table_counter += 1
                     item.body_tag = 'tbl'
                     items.append(item)
@@ -411,6 +415,7 @@ class OpenXMLDocumentEngine:
                 elif tag == 'sdt':
                     # 结构化文档标签
                     item = self._extract_sdt_item(child, item_idx)
+                    item.paragraph_signature = _paragraph_signature(child, relationships)
                     item.body_tag = 'sdt'
                     items.append(item)
                     item.index = len(items) - 1
@@ -707,7 +712,7 @@ class OpenXMLDocumentEngine:
     # ------------------------------------------------------------------
     # 表格提取
     # ------------------------------------------------------------------
-    def _extract_table_item(self, tbl: etree._Element, tbl_idx: int) -> DocItem:
+    def _extract_table_item(self, tbl: etree._Element, tbl_idx: int, relationships: dict) -> DocItem:
         item = DocItem()
         item.index = -1
         item.type = 'table'
@@ -730,6 +735,7 @@ class OpenXMLDocumentEngine:
                 cell_text = self._get_cell_text(tc)
                 row.append({
                     'text': cell_text,
+                    'signature': _paragraph_signature(tc, relationships),
                     'rowspan': vMerge,
                     'colspan': hMerge,
                 })
@@ -764,14 +770,10 @@ class OpenXMLDocumentEngine:
         item = DocItem()
         item.index = idx
         item.type = 'sdt'
-        tag_el = sdt.find(f'.//{_wtag("tag")}')
-        item.item_id = tag_el.get(_wtag('val'), '') if tag_el is not None else f'sdt_{idx}'
         item.xml = sdt
-        # 取 SDT 内第一个段落文字
-        first_p = sdt.find(_wtag('p'))
-        if first_p is not None:
-            texts = [t.text for t in first_p.iter(_wtag('t')) if t.text]
-            item.content = ''.join(texts).strip()
+        content = sdt.find(_wtag('sdtContent'))
+        if content is not None:
+            item.content = '\n'.join(self._get_para_text(p) for p in content.iter(_wtag('p')))
         item.item_id = hashlib.md5(f"{item.content}|sdt".encode()).hexdigest()[:16]
         return item
 
@@ -894,17 +896,8 @@ class OpenXMLDocumentEngine:
                            if node.get('id', '').isdecimal())
             self._next_drawing_id = max(drawing_ids, default=0) + 1
 
-            # 解析现有评论 ID 确保唯一性
-            comments_path = os.path.join(extract_dir, 'word', 'comments.xml')
-            global_next_cid = 0
-            if os.path.exists(comments_path):
-                try:
-                    existing_c_tree = etree.parse(comments_path)
-                    existing_c_ids = [int(el.get(_wtag('id'), 0)) for el in existing_c_tree.getroot().findall('.//' + _wtag('comment'))]
-                    if existing_c_ids:
-                        global_next_cid = max(existing_c_ids) + 1
-                except Exception:
-                    pass
+            self.review_comments = WordComments(base_doc, copies)
+            global_next_cid = self.review_comments.next_id
 
             # 💡 核心改进：按 (副本索引, 作者) 存储批注，确保颜色一致
             self.copy_comment_ids = {} # {copy_idx: [(cid, author, text)]}
@@ -918,19 +911,11 @@ class OpenXMLDocumentEngine:
                 self.copy_comment_ids[copy_idx].append((cid, author, comment_text))
                 return cid
 
-            # 建立 body 子元素列表（仅块级），每次操作后重新构建以保持同步
-            def rebuild_blocks():
-                block_tags = {_wtag('p'), _wtag('tbl'), _wtag('sdt')}
-                return [c for c in body if c.tag in block_tags]
-
-            blocks = rebuild_blocks()
-            block_by_idx: Dict[int, etree._Element] = {}
-            for i, b in enumerate(blocks):
-                block_by_idx[i] = b
-
-            # 建立 body.children 索引缓存（避免重复 list(body) 调用）
-            def get_body_children_list():
-                return list(body)
+            # Diff positions refer to every original body child, including the final
+            # section properties. Keep those boundaries even as the document grows.
+            original_children = list(body)
+            block_tags = {_wtag('p'), _wtag('tbl'), _wtag('sdt')}
+            blocks = [child for child in original_children if child.tag in block_tags]
 
             # ── 统一逆序处理所有变更 ───────────────────────────────────────
             if changes:
@@ -970,22 +955,28 @@ class OpenXMLDocumentEngine:
                         if is_conflict:
                             self._replaced_positions.add(pos)
 
-                    elif ctype in ('modify', 'table', 'image'):
+                    elif ctype in ('modify', 'table', 'image', 'sdt'):
                         self._apply_modify(body, blocks, pos, change, author, color, get_comment_id,
                                            extract_dir, copy_path, skip_comment, is_conflict)
 
                     elif ctype == 'insert' or ctype.endswith('_insert'):
-                        self._apply_insert(body, blocks, pos, change, author, color, get_comment_id, extract_dir, copy_path, skip_comment)
+                        self._apply_insert(body, original_children, change.position, change, author, color,
+                                           get_comment_id, extract_dir, copy_path, skip_comment)
 
                     # 移除了块索引的灾难性刷新
 
+            self.review_comments.restore_ranges(body)
+            self._deduplicate_control_ids(body)
             # 写回 document.xml
             doc_tree.write(doc_xml_path, xml_declaration=True,
                            encoding='UTF-8', standalone=True)
 
             # 更新 comments.xml（如有新增批注）
-            if self.copy_comment_ids:
+            if self.copy_comment_ids or self.review_comments.imports:
                 self._update_comments_xml(extract_dir, self.copy_comment_ids, copy_colors)
+                self.review_comments.write(extract_dir, self._clone_relationships_and_media)
+                if self.review_comments.imports:
+                    print(f"    [批注] 已归集 {len(self.review_comments.imports)} 条新增或更新的人工批注")
 
             # 先在输出目录生成完整文件，再替换目标，避免留下半写入的合稿。
             with tempfile.NamedTemporaryFile(dir=output_dir, suffix='.tmp', delete=False) as staged:
@@ -1063,6 +1054,19 @@ class OpenXMLDocumentEngine:
         if ctype == 'table':
             self._apply_table_diff(body, blocks, pos, change, author, color, get_cid_fn,
                                    extract_dir, copy_path, skip_comment, is_conflict)
+        elif ctype == 'sdt':
+            control = etree.fromstring(change.format_info['copy_xml'].encode('utf-8'))
+            self._assign_copy_local_ids(control, change.copy_index)
+            if extract_dir and copy_path:
+                self._clone_relationships_and_media(control, copy_path, extract_dir)
+            if not skip_comment:
+                cid = get_cid_fn(change.copy_index, author, f"[{author} 修改内容控件]")
+                self._add_comment_to_element(control, cid, author)
+            if is_conflict:
+                blk.addnext(control)
+            else:
+                body.replace(blk, control)
+                blocks[pos] = control
         else:
             # 段落修改
             self._apply_para_modify(body, blocks, pos, change, author, color, get_cid_fn, extract_dir, copy_path, skip_comment)
@@ -1104,6 +1108,7 @@ class OpenXMLDocumentEngine:
 
     def _assign_copy_local_ids(self, element, copy_index):
         """Assign fresh drawing and revision identifiers to imported markup."""
+        self.review_comments.remap(element, copy_index)
         for node in element.iter():
             if node.tag == _wptag('docPr') and node.get('id') is not None:
                 node.set('id', str(self._next_drawing_id))
@@ -1428,8 +1433,9 @@ class OpenXMLDocumentEngine:
         fmt = change.format_info or {}
         diff_cells = json.loads(change.content)
         copy_table_xml = fmt.get('copy_tbl_xml')
-        if copy_table_xml and (fmt.get('structure_changed') or is_conflict):
-            copy_table = etree.fromstring(copy_table_xml.encode('utf-8'))
+        copy_table = etree.fromstring(copy_table_xml.encode('utf-8')) if copy_table_xml else None
+        if copy_table is not None and (fmt.get('structure_changed') or is_conflict):
+            self._assign_copy_local_ids(copy_table, change.copy_index)
             if extract_dir and copy_path:
                 self._clone_relationships_and_media(copy_table, copy_path, extract_dir)
 
@@ -1446,56 +1452,83 @@ class OpenXMLDocumentEngine:
                 blocks[pos] = copy_table
             return
 
+        target_rows = tbl_el.findall(_wtag('tr'))
+        source_cells = []
+        if copy_table is not None:
+            source_cells = [row.findall(_wtag('tc')) for row in copy_table.findall(_wtag('tr'))]
+        comment_target = None
         for diff in diff_cells:
-            r_idx = diff.get('row', 0)
-            c_idx = diff.get('col', 0)
-            new_text = diff.get('new', '')
-
-            rows = tbl_el.findall(_wtag('tr'))
-            if r_idx >= len(rows):
+            row, col = diff.get('row', 0), diff.get('col', 0)
+            if not 0 <= row < len(target_rows):
                 continue
-            row_el = rows[r_idx]
-            cells = row_el.findall(_wtag('tc'))
-            if c_idx >= len(cells):
+            cells = target_rows[row].findall(_wtag('tc'))
+            if not 0 <= col < len(cells):
                 continue
-            cell_el = cells[c_idx]
-
-            # 更新单元格文字
-            for para in cell_el.findall(_wtag('p')):
-                for run in para.findall(_wtag('r')):
-                    for t in run.findall(_wtag('t')):
-                        t.text = ''
-                # 找一个 run 或新建
-                runs = [r for r in para.findall(_wtag('r')) if r.find(_wtag('t')) is not None or r.find(_wtag('delText')) is not None]
-                if runs:
-                    r = runs[0]
+            cell = cells[col]
+            if copy_table is not None:
+                # Keep the revised cell's paragraphs, runs and links without replacing adjacent cells.
+                revised = source_cells[row][col]
+                self._assign_copy_local_ids(revised, change.copy_index)
+                if extract_dir and copy_path:
+                    self._clone_relationships_and_media(revised, copy_path, extract_dir)
+                target_rows[row].replace(cell, revised)
+                cell = revised
+            else:
+                # Older callers can supply only a plain-text cell diff.
+                texts = list(cell.iter(_wtag('t')))
+                if texts:
+                    texts[0].text = diff.get('new', '')
+                    texts[0].set('{http://www.w3.org/XML/1998/namespace}space', 'preserve')
+                    for extra in texts[1:]:
+                        extra.text = ''
                 else:
-                    r = etree.SubElement(para, _wtag('r'))
-                t_el = r.find(_wtag('t'))
-                if t_el is None:
-                    t_el = etree.SubElement(r, _wtag('t'))
-                t_el.set('{http://www.w3.org/XML/1998/namespace}space', 'preserve')
-                t_el.text = new_text
+                    para = cell.find(_wtag('p'))
+                    if para is None:
+                        para = etree.SubElement(cell, _wtag('p'))
+                    run = etree.SubElement(para, _wtag('r'))
+                    text = etree.SubElement(run, _wtag('t'))
+                    text.set('{http://www.w3.org/XML/1998/namespace}space', 'preserve')
+                    text.text = diff.get('new', '')
 
-                # 加红色
-                rPr = r.find(_wtag('rPr'))
-                if rPr is None:
-                    rPr = etree.SubElement(r, _wtag('rPr'))
-                clr = rPr.find(_wtag('color'))
-                if clr is None:
-                    clr = etree.SubElement(rPr, _wtag('color'))
-                clr.set(_wtag('val'), color)  # 用作者颜色标
+            for run in cell.iter(_wtag('r')):
+                if run.find(_wtag('t')) is None:
+                    continue
+                props = run.find(_wtag('rPr'))
+                if props is None:
+                    props = etree.Element(_wtag('rPr'))
+                    run.insert(0, props)
+                mark = props.find(_wtag('color'))
+                if mark is None:
+                    mark = etree.SubElement(props, _wtag('color'))
+                mark.set(_wtag('val'), color)
+            if comment_target is None:
+                comment_target = cell.find('.//' + _wtag('p'))
 
-        # 不要在表格外插入提示段落，而是把批注加到表格最前面的格子
-        if not skip_comment:
-            copy_idx = change.copy_index
+        if not skip_comment and comment_target is not None:
             comment_text = f"[{author} 修改表格] {len(diff_cells)} 处修改"
-            tbl_cid = get_cid_fn(copy_idx, author, comment_text)
-            first_p = tbl_el.find('.//' + _wtag('p'))
-            if first_p is not None:
-                self._add_comment_to_element(first_p, tbl_cid, author)
+            cid = get_cid_fn(change.copy_index, author, comment_text)
+            self._add_comment_to_element(comment_target, cid, author)
 
-    def _clone_relationships_and_media(self, elem: etree._Element, copy_path: str, extract_dir: str):
+    @staticmethod
+    def _deduplicate_control_ids(body):
+        # Conflicting copies of the same content control are distinct controls in the output.
+        ids = body.findall(f'.//{_wtag("sdtPr")}/{_wtag("id")}')
+        key = _wtag('val')
+        reserved = {node.get(key) for node in ids}
+        seen = set()
+        candidate = 1
+        for node in ids:
+            value = node.get(key)
+            if value in seen:
+                while str(candidate) in reserved:
+                    candidate += 1
+                value = str(candidate)
+                node.set(key, value)
+                reserved.add(value)
+            seen.add(value)
+
+    def _clone_relationships_and_media(self, elem: etree._Element, copy_path: str, extract_dir: str,
+                                       owner: str = 'document.xml'):
         """
         复制 elem 内部引用的 rId 对应资源，并更新 elem 中的 rId 以匹配 target 的 .rels。
         同时更新相应的 [Content_Types].xml。
@@ -1513,15 +1546,16 @@ class OpenXMLDocumentEngine:
 
         try:
             with zipfile.ZipFile(copy_path, 'r') as source_zf:
-                if 'word/_rels/document.xml.rels' not in source_zf.namelist():
-                    raise ValueError("副本缺少正文的资源关系表")
-                with source_zf.open('word/_rels/document.xml.rels') as f:
+                rels_part = f'word/_rels/{owner}.rels'
+                if rels_part not in source_zf.namelist():
+                    raise ValueError(f"副本缺少资源关系表: {rels_part}")
+                with source_zf.open(rels_part) as f:
                     source_rels_root = etree.parse(f).getroot()
 
                 with source_zf.open('[Content_Types].xml') as f:
                     source_ct_root = etree.parse(f).getroot()
 
-                target_rels_path = os.path.join(extract_dir, 'word', '_rels', 'document.xml.rels')
+                target_rels_path = os.path.join(extract_dir, 'word', '_rels', owner + '.rels')
                 if os.path.exists(target_rels_path):
                     target_rels_tree = etree.parse(target_rels_path)
                 else:
@@ -1592,7 +1626,8 @@ class OpenXMLDocumentEngine:
                         source_part = posixpath.normpath(posixpath.join('/word', target_path_relative))
                         source_item_path = source_part.lstrip('/')
                         dirname, filename = posixpath.split(source_part)
-                        new_part = posixpath.join(dirname, f"{new_rid}_{filename}")
+                        prefix = '' if owner == 'document.xml' else 'comment_'
+                        new_part = posixpath.join(dirname, f"{prefix}{new_rid}_{filename}")
                         dest_path = os.path.abspath(os.path.join(extract_dir, *new_part.lstrip('/').split('/')))
                         if os.path.commonpath((extract_dir, dest_path)) != extract_dir:
                             raise ValueError("DOCX 资源路径超出合稿目录")
@@ -1659,7 +1694,7 @@ class OpenXMLDocumentEngine:
                 new_border.set(_wtag('color'), 'auto')  # 自动黑色
 
     def _apply_insert(self, body: etree._Element,
-                       blocks: List[etree._Element],
+                       original_children: List[etree._Element],
                        pos: int,
                        change: DocumentChange,
                        author: str, color: str,
@@ -1736,11 +1771,7 @@ class OpenXMLDocumentEngine:
                 if first_p is not None:
                     self._add_comment_to_element(first_p, cid, author)
             
-            if 0 <= pos <= len(blocks):
-                insert_idx = list(body).index(blocks[pos]) if pos < len(blocks) else len(body)
-            else:
-                insert_idx = len(body)
-            body.insert(insert_idx, new_tbl)
+            new_block = new_tbl
         else:
             # 段落或其他元素：将其文字标红，然后直接插入
             if new_para is not None:
@@ -1754,11 +1785,14 @@ class OpenXMLDocumentEngine:
                         clr = etree.SubElement(rPr, _wtag('color'))
                     clr.set(_wtag('val'), color)
                 
-                if 0 <= pos <= len(blocks):
-                    insert_idx = list(body).index(blocks[pos]) if pos < len(blocks) else len(body)
-                else:
-                    insert_idx = len(body)
-                body.insert(insert_idx, new_para)
+            new_block = new_para
+
+        if new_block is not None:
+            anchor = original_children[pos] if 0 <= pos < len(original_children) else body.find(_wtag('sectPr'))
+            if anchor is None:
+                body.append(new_block)
+            else:
+                anchor.addprevious(new_block)
 
     # def _set_heading_attributes(self, p_el: etree._Element, level: int) -> None:
     #     """为段落设置标题属性（样式 ID 和纲目级别）
@@ -2326,13 +2360,13 @@ class MultiCopyMerger:
         print("\n[1/5] 拆解文档...")
         self._disassemble_documents()
 
-        # 2. 标题识别
-        print("\n[2/5] 标题识别...")
-        self._detect_all_headings()
-
-        # 3. 标题匹配
-        print("\n[3/5] 标题匹配...")
-        self._match_all_headings()
+        if self.diff_mode == 'direct':
+            print("\n直接比对全文...")
+        else:
+            print("\n[2/5] 标题识别...")
+            self._detect_all_headings()
+            print("\n[3/5] 标题匹配...")
+            self._match_all_headings()
 
         # 4. diff 检测
         print("\n[4/5] diff 检测...")
@@ -2424,16 +2458,22 @@ class MultiCopyMerger:
         self.changes_by_author.clear()
         for i, (copy_path, author) in enumerate(self.copies):
             print(f"  [{i+1}/{len(self.copies)}] diff 检测 {author} 的副本...")
-            self._extract_changes(author, i)
+            if self.diff_mode == 'direct':
+                changes = self._extract_changes_direct(self.copy_items_list[i], author, i)
+            else:
+                changes = self._extract_changes(author, i)
 
             # 使用唯一键避免同名作者覆盖
             unique_key = f"{author}_{i}"
-            print(f"    - 发现 {len(self.changes_by_author.get(unique_key, []))} 处变更")
+            changes = self._deduplicate_changes(changes)
+            self.changes_by_author[unique_key] = changes
+            self._print_grouped_changes(changes)
+            print(f"    - 发现 {len(changes)} 处变更")
 
         # 冲突检测
         self._detect_conflicts()
 
-    def _extract_changes(self, author: str, author_idx: int):
+    def _extract_changes(self, author: str, author_idx: int) -> List[DocumentChange]:
         """
         基于锚点分块的 diff（直接使用成员变量）：
         - 1. 锚点对齐已在 _match_all_headings 完成，结果存储在成员变量
@@ -2570,15 +2610,7 @@ class MultiCopyMerger:
             )
             changes.extend(block_changes)
 
-        # 智能去重（删除去重，新增/修改保留全部）
-        changes = self._deduplicate_changes(changes)
-
-        # 存储到成员变量
-        unique_key = f"{author}_{author_idx}"
-        self.changes_by_author[unique_key] = changes
-
-        # 打印变更详情清单
-        self._print_grouped_changes(changes)
+        return changes
 
     def _print_grouped_changes(self, changes: List[DocumentChange]) -> None:
         """用统一矩阵表格展示变更明细清单 (纯文本标签方案，确保 Windows 下 100% 对齐)"""
@@ -2771,13 +2803,13 @@ class MultiCopyMerger:
                     for i in range(o_end - 1, o_start + replace_len - 1, -1):
                         changes.extend(self._make_delete_change(o_wrapped[i].orig, author, copy_index))
                 elif c_end - c_start > o_end - o_start:
-                    for i in range(c_end - 1, c_start + replace_len - 1, -1):
+                    for i in range(c_start + replace_len, c_end):
                         changes.extend(self._make_insert_change(c_wrapped[i].orig, o_end, author, copy_index))
             elif tag == 'delete':
                 for i in range(o_end - 1, o_start - 1, -1):
                     changes.extend(self._make_delete_change(o_wrapped[i].orig, author, copy_index))
             elif tag == 'insert':
-                for i in range(c_end - 1, c_start - 1, -1):
+                for i in range(c_start, c_end):
                     changes.extend(self._make_insert_change(c_wrapped[i].orig, o_start, author, copy_index))
 
         return changes
@@ -3630,6 +3662,21 @@ class MultiCopyMerger:
                 format_info=format_info,
             ))
 
+        elif o_item.type == c_item.type == 'sdt':
+            changes.append(DocumentChange(
+                change_id=f"{author}_{copy_index}_sdt_{o_item.index}",
+                change_type='sdt',
+                position=o_item.index,
+                content=c_item.content,
+                author=author,
+                timestamp=datetime.now(),
+                copy_index=copy_index,
+                page_number=o_item.page,
+                paragraph_index=o_item.index,
+                para_order=o_item.index,
+                format_info={'item_type': 'sdt', 'copy_xml': etree.tostring(c_item.xml, encoding='unicode')},
+            ))
+
         elif o_item.type == 'image':
             changes.append(DocumentChange(
                 change_id=f"{author}_{copy_index}_img_mod_{o_item.index}",
@@ -3789,7 +3836,7 @@ class MultiCopyMerger:
                 o_text = (o_cell.get('text', '') or '' if isinstance(o_cell, dict) else '').strip()
                 c_text = (c_cell.get('text', '') or '' if isinstance(c_cell, dict) else '').strip()
 
-                if o_text != c_text:
+                if (o_cell or {}).get('signature', o_text) != (c_cell or {}).get('signature', c_text):
                     diff_cells.append({
                         'row': r,
                         'col': c,
@@ -4086,7 +4133,7 @@ class MultiCopyMerger:
         def write_order(change):
             operation = change.change_type.rsplit('_', 1)[-1]
             priority = {'insert': 2, 'delete': 1}.get(operation, 0)
-            return change.true_block_index, priority, change.copy_index
+            return change.position, priority, change.copy_index
 
         all_changes_sorted = sorted(all_changes, key=write_order, reverse=True)
         print(f"    - 待写入变更: {len(all_changes_sorted)} 条")
@@ -4171,6 +4218,7 @@ class MultiCopyMerger:
                         type_label_map = {
                             'delete': '删除', 'insert': '新增',
                             'modify': '修改', 'table': '表格修改',
+                            'sdt': '内容控件修改',
                             'table_insert': '表格新增', 'table_delete': '表格删除',
                         }
                         type_label = type_label_map.get(change.change_type, change.change_type.upper())

@@ -2,6 +2,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 import unittest
+from unittest.mock import patch
 
 try:
     import tkinter as tk
@@ -81,6 +82,35 @@ class MergeWindowTests(unittest.TestCase):
         self.assertTrue(self.ui.start_button.instate(["!disabled"]))
         self.assert_actions(False)
         self.assertFalse(self.output.exists())
+
+    def test_changed_paths_invalidate_previous_results(self):
+        write_docx(self.copies / "副本.docx", [paragraph("Revised report")])
+        self.ui.start_button.invoke()
+        self.wait_for_merge()
+        self.assert_actions(True)
+
+        self.ui.copies.set(str(self.folder / "不存在"))
+        self.assert_actions(False)
+        self.assertEqual(self.ui.progress.cget("value"), 0)
+        self.assertEqual(self.ui.status.cget("text"), "等待开始")
+        self.ui.start_button.invoke()
+        self.assertFalse(self.ui.running)
+        self.assertIn("目录", self.ui.status.cget("text"))
+        self.assert_actions(False)
+
+    def test_successful_exit_requires_all_three_files(self):
+        write_docx(self.copies / "副本.docx", [paragraph("Revised report")])
+
+        def incomplete_merge(paths, events):
+            paths[2].write_bytes(paths[0].read_bytes())
+            events.put(("done", 0))
+
+        with patch("mddm.merge_gui.run_merge", incomplete_merge):
+            self.ui.start_button.invoke()
+            self.wait_for_merge()
+        self.assertIn("合并失败", self.ui.status.cget("text"))
+        self.assertIn("合稿_merged_changes_log.txt", self.ui.console.get("1.0", "end"))
+        self.assert_actions(False)
 
 
 if __name__ == "__main__":
